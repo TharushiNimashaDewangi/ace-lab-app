@@ -1,0 +1,116 @@
+# Build and deploy DEV (design doc v1.3, sections 5.2 and 5.3)
+# On every merge into develop:
+#   build      : build ONE BAR (no environment values) and publish it as a GitHub pre-release
+#   deploy-dev : deploy that same BAR to DEV, applying DEV values from the config repo
+name: Build and deploy DEV
+
+on:
+  push:
+    branches: [develop]              # merge into develop = automatic DEV deploy
+  workflow_dispatch:                 # manual run from the Actions tab
+
+env:
+  APP: LabHelloAPI
+  ACE_IMAGE: ibmint13:13.0.9.0
+  ACE_IMAGE_ID: sha256:9c407459cfb2789d4c9fcdf75638dab78b21e71c03e78c1ea749ea7b485f6462
+  CONFIG_REPO: TharushiNimashaDewangi/ace-lab-config
+  DEV_ADMIN: https://127.0.0.1:7610  # DEV admin API (lab)
+  DEV_HTTP: http://127.0.0.1:7810    # DEV application port (lab)
+
+jobs:
+  # ---------------- JOB 1: build once ----------------
+  build:
+    runs-on: [self-hosted, ace-lab]
+    timeout-minutes: 20
+    permissions:
+      contents: write                # needed to create the GitHub Release
+    outputs:
+      tag: ${{ steps.ver.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify pinned ibmint image
+        run: |
+          ACTUAL=$(docker image inspect "$ACE_IMAGE" --format '{{.Id}}')
+          [ "$ACTUAL" = "$ACE_IMAGE_ID" ] || { echo "::error::ibmint image drift: $ACTUAL"; exit 1; }
+
+      - name: Version tag (snapshot)
+        id: ver
+        run: echo "tag=v$(tr -d '[:space:]' < VERSION)-snapshot.${GITHUB_RUN_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build BAR (no environment values)
+        run: |
+          rm -rf out && mkdir -p out && chmod 777 out
+          docker run --rm --platform linux/amd64 --entrypoint bash \
+            -e APP -v "$PWD":/src:ro -v "$PWD/out":/out "$ACE_IMAGE" -c \
+            '. /opt/ibm/ace-13/server/bin/mqsiprofile >/dev/null &&
+             ibmint package --input-path /src --project "$APP" --output-bar-file /out/$APP.bar'
+          (cd out && shasum -a 256 "$APP.bar" > "$APP.bar.sha256" && cat "$APP.bar.sha256")
+
+      - name: Publish as GitHub pre-release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.ver.outputs.tag }}
+        run: |
+          gh release create "$TAG" out/$APP.bar out/$APP.bar.sha256 \
+            --prerelease --target "$GITHUB_SHA" --title "$TAG" \
+            --notes "Snapshot of develop @ $GITHUB_SHA. The BAR holds no environment values."
+
+  # ---------------- JOB 2: deploy to DEV (only after build succeeds) ----------------
+  deploy-dev:
+    needs: build
+    runs-on: [self-hosted, ace-lab]
+    timeout-minutes: 20
+    environment: dev                 # GitHub Environment "dev" (no approval)
+    concurrency: deploy-dev          # one deployment to DEV at a time
+    permissions:
+      contents: read
+    env:
+      TAG: ${{ needs.build.outputs.tag }}
+    steps:
+      - name: Download BAR from the release and verify checksum
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          rm -rf rel && gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel
+          (cd rel && shasum -a 256 -c "$APP.bar.sha256")
+
+      - name: Get DEV values (config repo, branch dev)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.CONFIG_REPO }}
+          ref: dev
+          path: config
+          token: ${{ secrets.CONFIG_REPO_TOKEN }}   # read-only token
+
+      - name: Check the properties file exists
+        run: |
+          test -f "config/$APP.properties" || { echo "::error::$APP.properties missing in dev branch"; exit 1; }
+          echo "CONFIG_COMMIT=$(git -C config rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Deploy to DEV with ibmint (values applied at deploy time)
+        run: |
+          docker run --rm --platform linux/amd64 --network ace-lab-net --entrypoint bash \
+            -e APP -v "$PWD/rel":/rel:ro -v "$PWD/config":/cfg:ro "$ACE_IMAGE" -c \
+            '. /opt/ibm/ace-13/server/bin/mqsiprofile >/dev/null &&
+             ibmint deploy --input-bar-file /rel/$APP.bar --overrides-file /cfg/$APP.properties \
+               --output-host ace-lab-dev --output-port 7600 --https --insecure'
+
+      - name: Verify the application is running
+        run: |
+          curl -sk "$DEV_ADMIN/apiv2/applications/$APP" | grep -q '"isRunning":true' \
+            || { echo "::error::$APP is not running on DEV"; exit 1; }
+          RESP=$(curl -s "$DEV_HTTP/lab/v1/hello?name=Pipeline"); echo "$RESP"
+          echo "$RESP" | grep -q '"environment":"DEV"' || { echo "::error::DEV values not applied"; exit 1; }
+
+      - name: Deployment record
+        run: |
+          {
+            echo "### Deployed to DEV"
+            echo "| Item | Value |"
+            echo "|---|---|"
+            echo "| Release | \`$TAG\` |"
+            echo "| BAR checksum | \`$(cut -d' ' -f1 rel/$APP.bar.sha256)\` |"
+            echo "| Config commit (dev) | \`$CONFIG_COMMIT\` |"
+            echo "| Source commit | \`$GITHUB_SHA\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
